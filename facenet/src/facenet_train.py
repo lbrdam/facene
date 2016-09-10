@@ -80,10 +80,10 @@ def main(args):
 
         # Calculate the total losses
         regularization_losses = tf.get_collection(tf.GraphKeys.REGULARIZATION_LOSSES)
-        total_triplet_loss = tf.add_n([triplet_loss] + regularization_losses, name='total_triplet_loss')
+        total_loss = tf.add_n([triplet_loss] + regularization_losses, name='total_loss')
 
         # Build a Graph that trains the model with one batch of examples and updates the model parameters
-        triplet_loss_train_op = facenet.train('tripletloss_', total_triplet_loss, global_step, args.optimizer, 
+        triplet_loss_train_op = facenet.train(total_loss, global_step, args.optimizer, 
             learning_rate, args.moving_average_decay)
         
         # Create a saver
@@ -118,7 +118,7 @@ def main(args):
                 epoch = sess.run(global_step, feed_dict=None) // args.epoch_size
                 # Train for one epoch
                 step = train_triplet_loss(args, sess, train_set, epoch, images_placeholder, labels_placeholder, phase_train_placeholder,
-                    learning_rate_placeholder, global_step, embeddings, total_triplet_loss, triplet_loss_train_op, summary_op, summary_writer)
+                    learning_rate_placeholder, global_step, embeddings, total_loss, triplet_loss_train_op, summary_op, summary_writer)
                 if args.lfw_dir:
                     _, _, accuracy, val, val_std, far = lfw.validate(sess, 
                         paths, actual_issame, args.seed, args.batch_size,
@@ -140,52 +140,6 @@ def main(args):
     return model_dir
 
 
-def train_classifier(args, sess, dataset, epoch, images_placeholder, labels_placeholder, phase_train_placeholder,
-          learning_rate_placeholder, global_step, loss, train_op, summary_op, summary_writer, regularization_losses):
-    batch_number = 0
-    
-    if args.learning_rate>0.0:
-        lr = args.learning_rate
-    else:
-        lr = get_learning_rate_from_file('../data/learning_rate_schedule.txt', epoch)
-    while batch_number < args.epoch_size:
-        print('Loading training data')
-        # Sample people and load new data
-        start_time = time.time()
-        image_paths, labels = facenet.sample_random_people(dataset, args.people_per_batch * args.images_per_person)
-        image_data = facenet.load_data(image_paths, args.random_crop, args.random_flip, args.image_size)
-        load_time = time.time() - start_time
-        print('Loaded %d images in %.2f seconds' % (image_data.shape[0], load_time))
-
-        # Perform training on the selected triplets
-        train_time = 0
-        i = 0
-        while i * args.batch_size < image_data.shape[0] and batch_number < args.epoch_size:
-            start_time = time.time()
-            batch = facenet.get_batch(image_data, args.batch_size, i)
-            label_batch = facenet.get_label_batch(np.asarray(labels, np.int64), args.batch_size, i)
-            feed_dict = {images_placeholder: batch, labels_placeholder: label_batch, 
-                phase_train_placeholder: True, learning_rate_placeholder: lr}
-            err, _, step, reg_loss = sess.run([loss, train_op, global_step, regularization_losses], feed_dict=feed_dict)
-            if (batch_number % 20 == 0):
-                summary_str, step = sess.run([summary_op, global_step], feed_dict=feed_dict)
-                summary_writer.add_summary(summary_str, global_step=step)
-            duration = time.time() - start_time
-            print('Epoch: [%d][%d/%d]\tTime %.3f\tLoss %2.3f\tRegLoss %2.3f' %
-                  (epoch, batch_number, args.epoch_size, duration, err, np.sum(reg_loss)))
-            batch_number += 1
-            i += 1
-            train_time += duration
-        # Add validation loss and accuracy to summary
-        summary = tf.Summary()
-        #pylint: disable=maybe-no-member
-        summary.value.add(tag='time/load', simple_value=load_time)
-        summary.value.add(tag='time/selection', simple_value=0.0)
-        summary.value.add(tag='time/train', simple_value=train_time)
-        summary.value.add(tag='time/total', simple_value=load_time+0.0+train_time)
-        summary_writer.add_summary(summary, step)
-    return step
-
 def train_triplet_loss(args, sess, dataset, epoch, images_placeholder, labels_placeholder, phase_train_placeholder,
           learning_rate_placeholder, global_step, embeddings, loss, train_op, summary_op, summary_writer):
     batch_number = 0
@@ -193,7 +147,7 @@ def train_triplet_loss(args, sess, dataset, epoch, images_placeholder, labels_pl
     if args.learning_rate>0.0:
         lr = args.learning_rate
     else:
-        lr = get_learning_rate_from_file('../data/learning_rate_schedule.txt', epoch)
+        lr = facenet.get_learning_rate_from_file('../data/learning_rate_schedule.txt', epoch)
     while batch_number < args.epoch_size:
         print('Loading training data')
         # Sample people and load new data
