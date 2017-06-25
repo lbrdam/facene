@@ -38,8 +38,12 @@ import numpy as np
 import h5py
 import os
 from datetime import datetime
+from scipy import misc
 
 def main(args):
+  
+    img_mean = np.array([134.10714722, 102.52040863, 87.15436554])
+    img_stddev = np.sqrt(np.array([3941.30175781, 2856.94287109, 2519.35791016]))
   
     network = importlib.import_module(args.model_def)
     pretrained_model = '/home/david/models/export/20170512-110547/model-20170512-110547.ckpt-250000'
@@ -82,9 +86,9 @@ def main(args):
         for _ in range(nrof_preprocess_threads):
             file_contents = tf.read_file(input_queue.dequeue())
             image = tf.image.decode_png(file_contents, channels=3)
-            #pylint: disable=no-member
             image.set_shape((args.image_size, args.image_size, 3))
-            image = tf.image.per_image_standardization(image)
+            image = tf.cast(image, tf.float32)
+            #pylint: disable=no-member
             imagesx.append([image])
     
         image_batch = tf.train.batch_join(
@@ -92,15 +96,21 @@ def main(args):
             capacity=4 * nrof_preprocess_threads * args.batch_size,
             allow_smaller_final_batch=False)
 
+        # Normalize
+        image_batch_norm = (image_batch-img_mean) / img_stddev
+        
         # Create encoder network
-        mean, log_variance = encoder(image_batch, batch_norm_params, args.embedding_size)
+        mean, log_variance = encoder(image_batch_norm, batch_norm_params, args.embedding_size)
         
         epsilon = tf.random_normal((args.batch_size, args.embedding_size))
         std = tf.exp(log_variance/2)
         latent_var = mean + epsilon * std
         
         # Create decoder network
-        reconstructed = decoder(latent_var, batch_norm_params)
+        reconstructed_norm = decoder(latent_var, batch_norm_params)
+        
+        # Un-normalize
+        reconstructed = (reconstructed_norm*img_stddev) + img_mean
         
         # Create reconstruction loss (perceptual loss)
         #   This requires an instance of the facenet model
@@ -111,9 +121,9 @@ def main(args):
             shp = image_batch.get_shape().as_list()
             shp[0] = -1
             #reconstructed = tf.zeros((128, 64, 64, 3), tf.float32, 'zeros')
-            xxx = tf.reshape(tf.stack([image_batch, reconstructed], axis=0), shp)
-            images_resize = tf.image.resize_images(xxx, (160,160))
-            prelogits, _ = network.inference(images_resize, 1.0, 
+            images = tf.reshape(tf.stack([image_batch_norm, reconstructed_norm], axis=0), shp)
+            images = tf.image.resize_images(images, (160,160))
+            prelogits, _ = network.inference(images, 1.0, 
                 phase_train=False, bottleneck_layer_size=128, weight_decay=0.0)
             #prelogits = slim.fully_connected(slim.flatten(images_resize), 128, weights_initializer=tf.truncated_normal_initializer(stddev=0.1))
             #embeddings = tf.nn.l2_normalize(prelogits, 1, 1e-10, name='embeddings')
@@ -179,8 +189,14 @@ def main(args):
             print('Running training')
             while step < args.max_nrof_steps:
                 start_time = time.time()
-                step, _, reconstruction_loss_, kl_loss_mean_, total_loss_, learning_rate_ = sess.run(
-                      [global_step, train_op, reconstruction_loss, kl_loss_mean, total_loss, learning_rate])
+                if step % 500 == 0:
+                    step, _, reconstruction_loss_, kl_loss_mean_, total_loss_, learning_rate_, rec_ = sess.run(
+                          [global_step, train_op, reconstruction_loss, kl_loss_mean, total_loss, learning_rate, reconstructed])
+                    img = get_images_on_grid(rec_, shape=(16,8))
+                    misc.imsave(os.path.join(model_dir, 'reconstructed_%06d.png' % step), img)
+                else:
+                    step, _, reconstruction_loss_, kl_loss_mean_, total_loss_, learning_rate_ = sess.run(
+                          [global_step, train_op, reconstruction_loss, kl_loss_mean, total_loss, learning_rate])
                 log['total_loss'] = np.append(log['total_loss'], total_loss_)
                 log['reconstruction_loss'] = np.append(log['reconstruction_loss'], reconstruction_loss_)
                 log['kl_loss'] = np.append(log['kl_loss'], kl_loss_mean_)
@@ -197,6 +213,15 @@ def main(args):
                     with h5py.File(log_file_name, 'w') as f:
                         for key, value in log.iteritems():
                             f.create_dataset(key, data=value)
+
+def get_images_on_grid(images, shape=(16,8)):
+    img = np.zeros((shape[1]*(64+3)+3, shape[0]*(64+3)+3, 3), np.float32)
+    for i in range(shape[1]):
+        x_start = i*(64+3)+3
+        for j in range(shape[0]):
+            y_start = j*(64+3)+3
+            img[x_start:x_start+64, y_start:y_start+64, :] = images[i*shape[0]+j, :, :, :]
+    return img
 
 def get_variables_to_train():
     train_variables = []
@@ -295,7 +320,7 @@ def parse_arguments(argv):
         help='Reconstruction loss factor.', default=0.5)
     parser.add_argument('--model_def', type=str,
         help='Model definition. Points to a module containing the definition of the inference graph.', default='models.inception_resnet_v1')
-
+    
     return parser.parse_args(argv)
   
     
